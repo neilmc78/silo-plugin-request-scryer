@@ -300,9 +300,15 @@ func (r *Router) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 		message = "Already in Scryer; searching for a release."
 	}
 	if !added.Reused || changed || (added.Reused && !series && !hasFile) {
-		if err := client.Search(ctx, titleID); err != nil {
-			// The title is monitored, so Scryer's RSS sync still finds it.
-			message = "Added to Scryer, but the search did not start; Scryer will pick it up from its RSS sync."
+		if err := startSearch(ctx, client, titleID); err != nil {
+			// The title is monitored, so Scryer's own background search of what
+			// is wanted still finds it.
+			reason := "Scryer was busy with another search"
+			if !errors.Is(err, scryer.ErrSearchBusy) {
+				reason = shorten(err.Error(), 200)
+			}
+			message = strings.TrimSuffix(message, "; searching for a release.") +
+				", but the search did not start (" + reason + "); Scryer's background search will pick it up."
 		}
 	}
 	message += libraryNote + seasonNote + tagNote
@@ -310,6 +316,31 @@ func (r *Router) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 		resp.Targets = append(resp.Targets, target(q, titleID, statusQueued, message))
 	}
 	return resp, nil
+}
+
+// searchRetryBudget is how long Fulfill waits for Scryer to finish another
+// search before it gives up on starting this one. Scryer runs one search at a
+// time and a search of a series takes seconds to tens of seconds; the wait
+// fits, with the season wait, in the 60 seconds Silo gives Fulfill.
+var searchRetryBudget = 20 * time.Second
+
+// startSearch asks Scryer to search a title and, while Scryer refuses because
+// another search is running, asks again every scryer.SearchRetryPoll until the
+// budget is spent. Any other error is returned at once.
+func startSearch(ctx context.Context, client *scryer.Client, titleID string) error {
+	waitCtx, cancel := context.WithTimeout(ctx, searchRetryBudget)
+	defer cancel()
+	for {
+		err := client.Search(ctx, titleID)
+		if !errors.Is(err, scryer.ErrSearchBusy) {
+			return err
+		}
+		select {
+		case <-waitCtx.Done():
+			return err
+		case <-time.After(scryer.SearchRetryPoll):
+		}
+	}
 }
 
 // configAnimeMoviesLibrary is the connection config key of the dropdown that
