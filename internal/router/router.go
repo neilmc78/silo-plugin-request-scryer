@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -42,6 +43,9 @@ type Router struct {
 	// tmdbBase is TMDB's address, changed by tests.
 	tmdbBase string
 	tmdb     sync.Map // tmdb id -> cachedSeasons
+	// tmdbFailed is when TMDB last failed to answer (Unix nanoseconds; 0: it
+	// has answered since).
+	tmdbFailed atomic.Int64
 }
 
 var _ pluginv1.RequestRouterServer = (*Router)(nil)
@@ -382,6 +386,31 @@ func (r *Router) tmdbSeasonsOf(ctx context.Context, conn *pluginv1.RouterConnect
 	return r.tmdbSeasons(ctx, tmdbKey(conn), tmdbID)
 }
 
+// tmdbRetryAfter is how long status checks leave TMDB alone after it failed to
+// answer.
+const tmdbRetryAfter = 5 * time.Minute
+
+// errTMDBSkipped means a status check did not ask TMDB because it failed to
+// answer a short while ago.
+var errTMDBSkipped = errors.New("TMDB failed a short while ago; not asked again yet")
+
+// statusSeasonsOf is tmdbSeasonsOf for a status check. Silo checks every open
+// request every few minutes, and a TMDB that does not answer would make each
+// check wait for the client's timeout, so after a failure only the seasons
+// already cached are used until tmdbRetryAfter has passed. Fulfill does not use
+// this: it always asks, so nothing is added with unmatched season numbers.
+func (r *Router) statusSeasonsOf(ctx context.Context, conn *pluginv1.RouterConnection, d *pluginv1.RequestDescriptor) ([]seasonmap.Season, error) {
+	id := d.GetExternalIds()["tmdb"]
+	failed := r.tmdbFailed.Load()
+	waiting := failed != 0 && r.now().Before(time.Unix(0, failed).Add(tmdbRetryAfter))
+	if waiting && id != "" && tmdbKey(conn) != "" {
+		if v, ok := r.tmdb.Load(id); !ok || !r.now().Before(v.(cachedSeasons).until) {
+			return nil, errTMDBSkipped
+		}
+	}
+	return r.tmdbSeasonsOf(ctx, conn, d)
+}
+
 // matchSeasons turns the TMDB season numbers Silo asked for into Scryer season
 // numbers, by air date and episode count (see seasonmap). With no TMDB seasons
 // the numbers are used as they are.
@@ -402,8 +431,14 @@ func (r *Router) tmdbSeasons(ctx context.Context, key, tmdbID string) ([]seasonm
 	}
 	seasons, err := tmdb.New(r.tmdbBase, key).Seasons(ctx, tmdbID)
 	if err != nil {
+		// A refused token and an unknown series are answers, and quick ones; a
+		// call the caller gave up on says nothing about TMDB.
+		if !errors.Is(err, tmdb.ErrKeyRefused) && !errors.Is(err, tmdb.ErrNotFound) && ctx.Err() == nil {
+			r.tmdbFailed.Store(r.now().UnixNano())
+		}
 		return nil, err
 	}
+	r.tmdbFailed.Store(0)
 	now := r.now()
 	r.tmdb.Range(func(k, v any) bool { // drop expired entries: the process lives long
 		if !now.Before(v.(cachedSeasons).until) {
@@ -596,7 +631,7 @@ func (r *Router) readState(ctx context.Context, conn *pluginv1.RouterConnection,
 		state.seasons = d.GetSeasons()
 		// The status only needs the seasons; if they cannot be matched now
 		// (TMDB down, say) the numbers are used rather than guessing a failure.
-		if theirs, err := r.tmdbSeasonsOf(ctx, conn, d); err == nil {
+		if theirs, err := r.statusSeasonsOf(ctx, conn, d); err == nil {
 			if mapped, err := matchSeasons(ctx, r.newClient(conn), titleID, state.seasons, theirs, false); err == nil {
 				state.seasons = mapped
 			}

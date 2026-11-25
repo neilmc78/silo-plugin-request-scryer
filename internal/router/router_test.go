@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1457,5 +1458,108 @@ func TestCheckStatusJudgesATitleOncePerCall(t *testing.T) {
 		if fake.ops[op] != 1 {
 			t.Fatalf("%s asked %d times, want 1 (all: %v)", op, fake.ops[op], fake.ops)
 		}
+	}
+}
+
+// A TMDB that does not answer made every status check wait for the client's
+// timeout, for every request on every pass. After a failure the status checks
+// leave it alone for a while; Fulfill still asks, and a refused token or an
+// unknown series is not remembered.
+func TestStatusChecksLeaveAFailedTMDBAlone(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status int
+		hits   int32 // after two checks in a row
+	}{
+		"server error":   {http.StatusServiceUnavailable, 1},
+		"rate limited":   {http.StatusTooManyRequests, 1},
+		"token refused":  {http.StatusUnauthorized, 2},
+		"unknown series": {http.StatusNotFound, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(tc.status)
+			}))
+			t.Cleanup(srv.Close)
+			r, conn := newTestRouter(t, &fakeScryer{title: seasonTitle(season("c1", "SEASON", "1", true, 2, 0, 2, "2022-01-09"))})
+			r.tmdbBase = srv.URL
+			clock := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+			r.now = func() time.Time { return clock }
+			d := seasonRequest(1)
+			d.ExternalIds["tmdb"] = "100"
+			check := func() {
+				t.Helper()
+				resp, err := r.CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
+					Request:     d,
+					Targets:     []*pluginv1.TargetRef{{Quality: "1080p", ConnectionId: "c1", ExternalId: "t1"}},
+					Connections: []*pluginv1.RouterConnection{conn},
+				})
+				if err != nil || resp.GetStatuses()[0].GetStatus() != statusQueued {
+					t.Fatalf("resp = %v, err = %v", resp, err)
+				}
+			}
+			check()
+			check()
+			if got := hits.Load(); got != tc.hits {
+				t.Fatalf("TMDB asked %d times by two checks, want %d", got, tc.hits)
+			}
+			// Fulfill always asks: it must not add with unmatched numbers.
+			before := hits.Load()
+			_, _ = fulfill(t, r, conn, d)
+			if got := hits.Load(); got != before+1 {
+				t.Fatalf("Fulfill asked TMDB %d times, want 1", got-before)
+			}
+			// Once the wait is over, a status check asks again.
+			clock = clock.Add(tmdbRetryAfter + time.Second)
+			before = hits.Load()
+			check()
+			if got := hits.Load(); got != before+1 {
+				t.Fatalf("after the wait TMDB was asked %d times, want 1", got-before)
+			}
+		})
+	}
+}
+
+// Seasons TMDB already answered stay in use while another call to it fails, and
+// a good answer ends the wait.
+func TestFailedTMDBKeepsCachedSeasons(t *testing.T) {
+	var down atomic.Bool
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		if down.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"seasons": []map[string]any{{"season_number": 1, "air_date": "2022-01-09", "episode_count": 4}}})
+	}))
+	t.Cleanup(srv.Close)
+	// TMDB's season 1 is Scryer's seasons 1 and 2; only matched numbers see
+	// that season 2 is still missing.
+	r, conn := newTestRouter(t, &fakeScryer{title: seasonTitle(season("c1", "SEASON", "1", true, 2, 2, 2, "2022-01-09"), season("c2", "SEASON", "2", true, 2, 0, 2, "2025-01-06"))})
+	r.tmdbBase = srv.URL
+	status := func(tmdbID string) string {
+		t.Helper()
+		d := seasonRequest(1)
+		d.ExternalIds["tmdb"] = tmdbID
+		resp, err := r.CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
+			Request:     d,
+			Targets:     []*pluginv1.TargetRef{{Quality: "1080p", ConnectionId: "c1", ExternalId: "t1"}},
+			Connections: []*pluginv1.RouterConnection{conn},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.GetStatuses()[0].GetStatus()
+	}
+	if got := status("100"); got != statusQueued {
+		t.Fatalf("matched: %q", got)
+	}
+	down.Store(true)
+	status("200") // fails: the wait starts
+	before := hits.Load()
+	if got := status("100"); got != statusQueued || hits.Load() != before {
+		t.Fatalf("cached series: status %q, TMDB asked %d times", got, hits.Load()-before)
 	}
 }
