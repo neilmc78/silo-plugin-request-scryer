@@ -163,6 +163,7 @@ func newTestRouter(t *testing.T, fake *fakeScryer) (*Router, *pluginv1.RouterCon
 	t.Cleanup(srv.Close)
 	r := New()
 	r.now = func() time.Time { return time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC) }
+	r.tmdbBase = "http://127.0.0.1:1" // no test reaches the real TMDB; those that need it set a fake
 	conn := &pluginv1.RouterConnection{Id: "c1", BaseUrl: srv.URL + "/", ApiKey: "ska_good"}
 	withConfig(t, conn, nil)
 	return r, conn
@@ -1561,5 +1562,56 @@ func TestFailedTMDBKeepsCachedSeasons(t *testing.T) {
 	before := hits.Load()
 	if got := status("100"); got != statusQueued || hits.Load() != before {
 		t.Fatalf("cached series: status %q, TMDB asked %d times", got, hits.Load()-before)
+	}
+}
+
+// The connection test checked only Scryer, so a TMDB token that did not work
+// showed up at the first series request.
+func TestTestConnectionChecksTheTMDBToken(t *testing.T) {
+	for name, tc := range map[string]struct {
+		token   string
+		status  int
+		ok      bool
+		message string
+		asked   int32
+	}{
+		"no token":           {"", http.StatusOK, true, "Connected to Scryer.", 0},
+		"token accepted":     {"eyJtest", http.StatusOK, true, "Connected to Scryer. TMDB accepted the token.", 1},
+		"token refused":      {"eyJtest", http.StatusUnauthorized, false, "TMDB refused the API Read Access Token", 1},
+		"TMDB failing":       {"eyJtest", http.StatusServiceUnavailable, true, "could not be checked: TMDB answered HTTP 503", 1},
+		"API key, not token": {"0123abc", http.StatusOK, false, "must be the API Read Access Token", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var asked atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path != "/3/authentication" || req.Header.Get("Authorization") != "Bearer "+tc.token {
+					t.Errorf("TMDB got %s with %q", req.URL.Path, req.Header.Get("Authorization"))
+				}
+				asked.Add(1)
+				w.WriteHeader(tc.status)
+			}))
+			t.Cleanup(srv.Close)
+			r, conn := newTestRouter(t, &fakeScryer{})
+			r.tmdbBase = srv.URL
+			withConfig(t, conn, map[string]any{configTMDBKey: tc.token})
+			got, err := r.TestConnection(context.Background(), &pluginv1.TestConnectionRequest{Connection: conn})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.GetOk() != tc.ok || !strings.Contains(got.GetMessage(), tc.message) || asked.Load() != tc.asked {
+				t.Fatalf("ok = %v, message = %q, TMDB asked %d times", got.GetOk(), got.GetMessage(), asked.Load())
+			}
+		})
+	}
+}
+
+// With Scryer refusing the key the test fails on that, and TMDB is not asked.
+func TestTestConnectionStopsAtScryer(t *testing.T) {
+	r, conn := newTestRouter(t, &fakeScryer{})
+	r.tmdbBase = "http://127.0.0.1:1"
+	conn.ApiKey = "ska_bad"
+	got, err := r.TestConnection(context.Background(), &pluginv1.TestConnectionRequest{Connection: conn})
+	if err != nil || got.GetOk() || strings.Contains(got.GetMessage(), "TMDB") {
+		t.Fatalf("resp = %v, err = %v", got, err)
 	}
 }

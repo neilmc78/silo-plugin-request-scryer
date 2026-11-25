@@ -84,6 +84,29 @@ func (c *Client) Seasons(ctx context.Context, tmdbID string) ([]seasonmap.Season
 	return seasons, nil
 }
 
+// CheckToken asks TMDB whether it accepts the token: nil, ErrKeyRefused, or why
+// it could not be told.
+func (c *Client) CheckToken(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.BaseURL+"/3/authentication", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Key)
+	req.Header.Set("Accept", "application/json")
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnreachable, err)
+	}
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized:
+		return ErrKeyRefused
+	case resp.StatusCode < 200 || resp.StatusCode > 299:
+		return fmt.Errorf("TMDB answered HTTP %d", resp.StatusCode)
+	}
+	return nil
+}
+
 // IsReadToken reports whether key looks like an API Read Access Token. TMDB issues
 // them as JWTs, which start with "eyJ"; the API key, which is not read-only, does not.
 func IsReadToken(key string) bool { return strings.HasPrefix(strings.TrimSpace(key), "eyJ") }

@@ -763,11 +763,32 @@ func (r *Router) TestConnection(ctx context.Context, req *pluginv1.TestConnectio
 	err := r.newClient(req.GetConnection()).Me(ctx)
 	switch {
 	case err == nil:
-		return &pluginv1.TestConnectionResponse{Ok: true, Message: "Connected to Scryer."}, nil
+		return r.testTMDB(ctx, tmdbKey(req.GetConnection())), nil
 	case errors.Is(err, scryer.ErrUnauthorized):
 		return &pluginv1.TestConnectionResponse{Message: "Scryer refused the API key. Create a key in Scryer under your profile's API keys."}, nil
 	default:
 		return &pluginv1.TestConnectionResponse{Message: "Could not reach Scryer: " + err.Error()}, nil
+	}
+}
+
+// testTMDB finishes a connection test that reached Scryer by checking the TMDB
+// token, if one is set. A token that cannot work fails the test, since series
+// requests would not go through with it; a TMDB that cannot be asked does not.
+func (r *Router) testTMDB(ctx context.Context, key string) *pluginv1.TestConnectionResponse {
+	const connected = "Connected to Scryer."
+	if key == "" {
+		return &pluginv1.TestConnectionResponse{Ok: true, Message: connected}
+	}
+	if problem := tmdbKeyProblem(key); problem != "" {
+		return &pluginv1.TestConnectionResponse{Message: connected + " " + problem}
+	}
+	switch err := tmdb.New(r.tmdbBase, key).CheckToken(ctx); {
+	case err == nil:
+		return &pluginv1.TestConnectionResponse{Ok: true, Message: connected + " TMDB accepted the token."}
+	case errors.Is(err, tmdb.ErrKeyRefused):
+		return &pluginv1.TestConnectionResponse{Message: connected + " TMDB refused the API Read Access Token; check it in the plugin settings."}
+	default:
+		return &pluginv1.TestConnectionResponse{Ok: true, Message: connected + " The TMDB token could not be checked: " + shorten(err.Error(), 200)}
 	}
 }
 
