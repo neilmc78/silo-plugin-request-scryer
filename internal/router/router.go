@@ -549,7 +549,9 @@ func (r *Router) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusReque
 		conns[c.GetId()] = c
 	}
 	resp := &pluginv1.CheckStatusResponse{}
-	titles := map[string]*scryer.Title{}
+	// Silo sends one target per quality, and they usually share the Scryer
+	// title: each title is read and judged once per call.
+	states := map[string]titleState{}
 	for _, t := range req.GetTargets() {
 		st := &pluginv1.TargetStatus{Quality: t.GetQuality(), ConnectionId: t.GetConnectionId()}
 		conn, ok := conns[t.GetConnectionId()]
@@ -559,42 +561,57 @@ func (r *Router) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusReque
 			continue
 		}
 		key := t.GetConnectionId() + "/" + t.GetExternalId()
-		title, seen := titles[key]
+		state, seen := states[key]
 		if !seen {
 			var err error
-			title, err = r.newClient(conn).Title(ctx, t.GetExternalId())
+			state, err = r.readState(ctx, conn, t.GetExternalId(), req.GetRequest())
 			if err != nil {
 				// Silo keeps the target as it is and asks again next pass.
 				return nil, err
 			}
-			titles[key] = title
+			states[key] = state
 		}
-		var seasons []int32
-		if d := req.GetRequest(); d.GetMediaType() == "series" {
-			seasons = d.GetSeasons()
-			// The status only needs the seasons; if they cannot be matched now
-			// (TMDB down, say) the numbers are used rather than guessing a failure.
-			if theirs, err := r.tmdbSeasonsOf(ctx, conn, d); err == nil {
-				if mapped, err := matchSeasons(ctx, r.newClient(conn), t.GetExternalId(), seasons, theirs, false); err == nil {
-					seasons = mapped
-				}
-			}
-		}
-		// A season with a file may still have monitored episodes to come, so when
-		// every requested season has some file the episodes are counted.
-		complete := false
-		if len(seasons) > 0 && title != nil && progressOf(title.Queue, r.now()) == nil && seasonsHaveFiles(title, seasons) {
-			missing, err := r.newClient(conn).MissingMonitoredEpisodes(ctx, t.GetExternalId(), seasons)
-			if err != nil {
-				// Silo keeps the target as it is and asks again next pass.
-				return nil, err
-			}
-			complete = missing == 0
-		}
-		r.describe(st, title, seasons, complete)
+		r.describe(st, state.title, state.seasons, state.complete)
 		resp.Statuses = append(resp.Statuses, st)
 	}
 	return resp, nil
+}
+
+// titleState is what CheckStatus needs to know about a Scryer title.
+type titleState struct {
+	title    *scryer.Title // nil: Scryer no longer has it
+	seasons  []int32       // the requested seasons, in Scryer's numbers
+	complete bool          // every monitored episode in them has a file
+}
+
+// readState reads a title and judges the requested seasons.
+func (r *Router) readState(ctx context.Context, conn *pluginv1.RouterConnection, titleID string, d *pluginv1.RequestDescriptor) (titleState, error) {
+	var state titleState
+	title, err := r.newClient(conn).Title(ctx, titleID)
+	if err != nil {
+		return state, err
+	}
+	state.title = title
+	if d.GetMediaType() == "series" {
+		state.seasons = d.GetSeasons()
+		// The status only needs the seasons; if they cannot be matched now
+		// (TMDB down, say) the numbers are used rather than guessing a failure.
+		if theirs, err := r.tmdbSeasonsOf(ctx, conn, d); err == nil {
+			if mapped, err := matchSeasons(ctx, r.newClient(conn), titleID, state.seasons, theirs, false); err == nil {
+				state.seasons = mapped
+			}
+		}
+	}
+	// A season with a file may still have monitored episodes to come, so when
+	// every requested season has some file the episodes are counted.
+	if len(state.seasons) > 0 && title != nil && progressOf(title.Queue, r.now()) == nil && seasonsHaveFiles(title, state.seasons) {
+		missing, err := r.newClient(conn).MissingMonitoredEpisodes(ctx, titleID, state.seasons)
+		if err != nil {
+			return state, err
+		}
+		state.complete = missing == 0
+	}
+	return state, nil
 }
 
 // seasonsHaveFiles reports whether every requested season Scryer has got at

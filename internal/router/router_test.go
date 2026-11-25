@@ -49,6 +49,8 @@ type fakeScryer struct {
 	tagCreateRace bool     // another request defines the tag just first: create fails, the label exists
 	tagsDown      bool     // the tag list answers 503, as when Scryer is restarting
 	tagged        []string // labels sent to updateTitleTags
+
+	ops map[string]int // queries asked, by operation name
 }
 
 func (f *fakeScryer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -66,6 +68,12 @@ func (f *fakeScryer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		f.t.Fatal(err)
+	}
+	if name := strings.Fields(strings.NewReplacer("(", " ", "{", " ").Replace(body.Query)); len(name) > 1 {
+		if f.ops == nil {
+			f.ops = map[string]int{}
+		}
+		f.ops[name[1]]++
 	}
 	reply := func(data map[string]any) { _ = json.NewEncoder(w).Encode(map[string]any{"data": data}) }
 	input := func() map[string]any { return body.Variables["input"].(map[string]any) }
@@ -1418,5 +1426,36 @@ func TestSeasonIsDoneWhenEveryMonitoredEpisodeHasAFile(t *testing.T) {
 				t.Fatalf("status = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// Silo sends one target per quality, all with the same Scryer title: the title
+// is judged once per call, and every target gets that answer.
+func TestCheckStatusJudgesATitleOncePerCall(t *testing.T) {
+	fake := &fakeScryer{title: seasonTitle(season("c1", "SEASON", "1", true, 2, 2, 2, "2022-01-09"))}
+	r, conn := newTestRouter(t, fake)
+	r.tmdbBase = fakeTMDB(t, http.StatusOK, [][3]any{{1, "2022-01-09", 2}}).URL
+	d := seasonRequest(1)
+	d.ExternalIds["tmdb"] = "123249"
+	var targets []*pluginv1.TargetRef
+	for _, q := range []string{"1080p", "2160p", "720p", "480p"} {
+		targets = append(targets, &pluginv1.TargetRef{Quality: q, ConnectionId: "c1", ExternalId: "t1"})
+	}
+	resp, err := r.CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{Request: d, Targets: targets, Connections: []*pluginv1.RouterConnection{conn}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.GetStatuses()) != len(targets) {
+		t.Fatalf("statuses = %d", len(resp.GetStatuses()))
+	}
+	for i, st := range resp.GetStatuses() {
+		if st.GetQuality() != targets[i].GetQuality() || st.GetStatus() != statusCompleted {
+			t.Fatalf("target %d: quality %q, status %q", i, st.GetQuality(), st.GetStatus())
+		}
+	}
+	for _, op := range []string{"SiloTitle", "SiloSeasonDates", "SiloMissing"} {
+		if fake.ops[op] != 1 {
+			t.Fatalf("%s asked %d times, want 1 (all: %v)", op, fake.ops[op], fake.ops)
+		}
 	}
 }
