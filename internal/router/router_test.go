@@ -1565,6 +1565,54 @@ func TestFailedTMDBKeepsCachedSeasons(t *testing.T) {
 	}
 }
 
+// When TMDB goes down and the series is not cached, the status must not be
+// reported completed with the wrong (Silo-numbered) season set: a split season
+// (TMDB S1 = Scryer S1+S2) would look complete on Scryer's S1 alone while S2
+// is still missing. Completion is held until TMDB answers again.
+func TestTMDBDownPreventsSpuriousCompletion(t *testing.T) {
+	var tmdbDown atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if tmdbDown.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"seasons": []map[string]any{{"season_number": 1, "air_date": "2022-01-09", "episode_count": 4}},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	// TMDB S1 = Scryer c1+c2; c1 is done, c2 is not. With only Silo's season [1],
+	// Scryer's c1 alone would appear complete.
+	r, conn := newTestRouter(t, &fakeScryer{title: seasonTitle(
+		season("c1", "SEASON", "1", true, 2, 2, 2, "2022-01-09"),
+		season("c2", "SEASON", "2", true, 2, 0, 2, "2025-01-06"),
+	)})
+	r.tmdbBase = srv.URL
+	check := func(id, want string) {
+		t.Helper()
+		d := seasonRequest(1)
+		d.ExternalIds["tmdb"] = id
+		resp, err := r.CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
+			Request:     d,
+			Targets:     []*pluginv1.TargetRef{{Quality: "1080p", ConnectionId: "c1", ExternalId: "t1"}},
+			Connections: []*pluginv1.RouterConnection{conn},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := resp.GetStatuses()[0].GetStatus(); got != want {
+			t.Fatalf("tmdb=%s: status = %q, want %q", id, got, want)
+		}
+	}
+	// With TMDB up, seasons are matched: S1 maps to c1+c2, and c2 is missing.
+	check("100", statusQueued)
+	// TMDB goes down. For an uncached series the mapping fails; completion must
+	// be held rather than reported with the wrong seasons.
+	tmdbDown.Store(true)
+	check("200", statusQueued) // first call: TMDB fails and starts the wait
+	check("200", statusQueued) // second call: errTMDBSkipped, still must be queued
+}
+
 // The connection test checked only Scryer, so a TMDB token that did not work
 // showed up at the first series request.
 func TestTestConnectionChecksTheTMDBToken(t *testing.T) {

@@ -617,6 +617,11 @@ type titleState struct {
 	title    *scryer.Title // nil: Scryer no longer has it
 	seasons  []int32       // the requested seasons, in Scryer's numbers
 	complete bool          // every monitored episode in them has a file
+	// tmdbUncertain is true when a TMDB key is set but TMDB failed or was
+	// skipped, so the season numbers may be unmatched. Completion is held until
+	// TMDB answers again: a split season (TMDB S1 = Scryer S1+S2) would look
+	// done on Scryer's season 1 alone while season 2 is still missing.
+	tmdbUncertain bool
 }
 
 // readState reads a title and judges the requested seasons.
@@ -635,11 +640,15 @@ func (r *Router) readState(ctx context.Context, conn *pluginv1.RouterConnection,
 			if mapped, err := matchSeasons(ctx, r.newClient(conn), titleID, state.seasons, theirs, false); err == nil {
 				state.seasons = mapped
 			}
+		} else if ctx.Err() == nil && !errors.Is(err, tmdb.ErrKeyRefused) && !errors.Is(err, tmdb.ErrNotFound) {
+			state.tmdbUncertain = true
 		}
 	}
 	// A season with a file may still have monitored episodes to come, so when
 	// every requested season has some file the episodes are counted.
-	if len(state.seasons) > 0 && title != nil && progressOf(title.Queue, r.now()) == nil && seasonsHaveFiles(title, state.seasons) {
+	// tmdbUncertain skips this: unmatched seasons could make a split season look
+	// complete while Scryer's other half is still missing.
+	if len(state.seasons) > 0 && title != nil && !state.tmdbUncertain && progressOf(title.Queue, r.now()) == nil && seasonsHaveFiles(title, state.seasons) {
 		missing, err := r.newClient(conn).MissingMonitoredEpisodes(ctx, titleID, state.seasons)
 		if err != nil {
 			return state, err
