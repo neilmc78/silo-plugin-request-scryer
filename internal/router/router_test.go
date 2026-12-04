@@ -52,6 +52,8 @@ type fakeScryer struct {
 	tagged        []string // labels sent to updateTitleTags
 
 	ops map[string]int // queries asked, by operation name
+
+	datesErr bool // makes the season dates query fail
 }
 
 func (f *fakeScryer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -141,6 +143,8 @@ func (f *fakeScryer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.Contains(body.Query, "triggerAcquisitionSearch"):
 		f.searches++
 		reply(map[string]any{"triggerAcquisitionSearch": map[string]any{"id": "job"}})
+	case strings.Contains(body.Query, "SiloSeasonDates") && f.datesErr:
+		w.WriteHeader(http.StatusServiceUnavailable)
 	case strings.Contains(body.Query, "title(id"):
 		title := f.title
 		if f.reads++; title != nil && f.reads <= f.hydrateAfter {
@@ -1611,6 +1615,41 @@ func TestTMDBDownPreventsSpuriousCompletion(t *testing.T) {
 	tmdbDown.Store(true)
 	check("200", statusQueued) // first call: TMDB fails and starts the wait
 	check("200", statusQueued) // second call: errTMDBSkipped, still must be queued
+}
+
+// With a token set, a request whose seasons cannot be matched is not completed.
+// A series TMDB does not know has nothing to match and keeps Silo's numbers.
+func TestUnmatchedSeasonsAreNotCompleted(t *testing.T) {
+	for name, tc := range map[string]struct {
+		tmdb     int
+		datesErr bool
+		want     string
+	}{
+		"token refused":            {http.StatusUnauthorized, false, statusQueued},
+		"season dates not read":    {http.StatusOK, true, statusQueued},
+		"series unknown to TMDB":   {http.StatusNotFound, false, statusCompleted},
+		"matched, both seasons in": {http.StatusOK, false, statusCompleted},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, conn := newTestRouter(t, &fakeScryer{datesErr: tc.datesErr, title: seasonTitle(
+				season("c1", "SEASON", "1", true, 2, 2, 2, "2022-01-09"),
+			)})
+			r.tmdbBase = fakeTMDB(t, tc.tmdb, [][3]any{{1, "2022-01-09", 2}}).URL
+			d := seasonRequest(1)
+			d.ExternalIds["tmdb"] = "100"
+			resp, err := r.CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
+				Request:     d,
+				Targets:     []*pluginv1.TargetRef{{Quality: "1080p", ConnectionId: "c1", ExternalId: "t1"}},
+				Connections: []*pluginv1.RouterConnection{conn},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := resp.GetStatuses()[0].GetStatus(); got != tc.want {
+				t.Fatalf("status = %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
 
 // The connection test checked only Scryer, so a TMDB token that did not work
