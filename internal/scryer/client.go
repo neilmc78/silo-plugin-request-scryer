@@ -20,9 +20,25 @@ import (
 // ErrUnauthorized means Scryer refused the API key.
 var ErrUnauthorized = errors.New("scryer refused the API key")
 
+// ErrSearchBusy means Scryer refused to start a search because it was running
+// another one: it runs one acquisition search at a time.
+var ErrSearchBusy = errors.New("scryer is running another search")
+
+// reasonSearchBusy is the reason Scryer gives (in the error's extensions) when
+// it refuses a search because another one is running.
+const reasonSearchBusy = "ACQUISITION_ANOTHER_SEARCH_RUNNING"
+
+// SearchRetryPoll is how long Search waits before asking again while Scryer is
+// busy with another search. Tests shorten it.
+var SearchRetryPoll = 2 * time.Second
+
 // GraphQLError is an error Scryer reported in a 200 response, such as a
-// validation failure. Retrying the same call will not help.
-type GraphQLError struct{ Messages []string }
+// validation failure. Retrying the same call will not help, except when Scryer
+// says it is busy (see ErrSearchBusy).
+type GraphQLError struct {
+	Messages []string
+	Reasons  []string // the machine-readable reason of each error that has one
+}
 
 func (e *GraphQLError) Error() string { return "scryer: " + strings.Join(e.Messages, "; ") }
 
@@ -323,10 +339,17 @@ func (c *Client) FindSeries(ctx context.Context, facet, tmdbID string) (string, 
 	return "", nil
 }
 
-// Search starts Scryer's automatic search for a title.
+// Search starts Scryer's automatic search for a title. Scryer runs one such
+// search at a time and refuses another while one is active; that comes back as
+// ErrSearchBusy, which a caller can wait out and ask again.
 func (c *Client) Search(ctx context.Context, titleID string) error {
 	const q = `mutation SiloSearch($input: TriggerAcquisitionSearchInput!) { triggerAcquisitionSearch(input: $input) { id } }`
-	return c.do(ctx, q, map[string]any{"input": map[string]any{"intent": "AUTOMATIC", "titleId": titleID}}, &struct{}{})
+	err := c.do(ctx, q, map[string]any{"input": map[string]any{"intent": "AUTOMATIC", "titleId": titleID}}, &struct{}{})
+	var gqlErr *GraphQLError
+	if errors.As(err, &gqlErr) && slices.Contains(gqlErr.Reasons, reasonSearchBusy) {
+		return fmt.Errorf("%w (%s)", ErrSearchBusy, strings.Join(gqlErr.Messages, "; "))
+	}
+	return err
 }
 
 // Title loads a title's files and downloads; it returns nil when Scryer no
@@ -630,7 +653,10 @@ func (c *Client) do(ctx context.Context, query string, vars map[string]any, out 
 	var envelope struct {
 		Data   json.RawMessage `json:"data"`
 		Errors []struct {
-			Message string `json:"message"`
+			Message    string `json:"message"`
+			Extensions struct {
+				Reason string `json:"reason"`
+			} `json:"extensions"`
 		} `json:"errors"`
 	}
 	if err := json.Unmarshal(raw, &envelope); err != nil {
@@ -640,6 +666,9 @@ func (c *Client) do(ctx context.Context, query string, vars map[string]any, out 
 		gqlErr := &GraphQLError{}
 		for _, e := range envelope.Errors {
 			gqlErr.Messages = append(gqlErr.Messages, e.Message)
+			if e.Extensions.Reason != "" {
+				gqlErr.Reasons = append(gqlErr.Reasons, e.Extensions.Reason)
+			}
 		}
 		return gqlErr
 	}
