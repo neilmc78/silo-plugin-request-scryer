@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -42,6 +43,9 @@ type Router struct {
 	// tmdbBase is TMDB's address, changed by tests.
 	tmdbBase string
 	tmdb     sync.Map // tmdb id -> cachedSeasons
+	// tmdbFailed is when TMDB last failed to answer (Unix nanoseconds; 0: it
+	// has answered since).
+	tmdbFailed atomic.Int64
 }
 
 var _ pluginv1.RequestRouterServer = (*Router)(nil)
@@ -382,6 +386,31 @@ func (r *Router) tmdbSeasonsOf(ctx context.Context, conn *pluginv1.RouterConnect
 	return r.tmdbSeasons(ctx, tmdbKey(conn), tmdbID)
 }
 
+// tmdbRetryAfter is how long status checks leave TMDB alone after it failed to
+// answer.
+const tmdbRetryAfter = 5 * time.Minute
+
+// errTMDBSkipped means a status check did not ask TMDB because it failed to
+// answer a short while ago.
+var errTMDBSkipped = errors.New("TMDB failed a short while ago; not asked again yet")
+
+// statusSeasonsOf is tmdbSeasonsOf for a status check. Silo checks every open
+// request every few minutes, and a TMDB that does not answer would make each
+// check wait for the client's timeout, so after a failure only the seasons
+// already cached are used until tmdbRetryAfter has passed. Fulfill does not use
+// this: it always asks, so nothing is added with unmatched season numbers.
+func (r *Router) statusSeasonsOf(ctx context.Context, conn *pluginv1.RouterConnection, d *pluginv1.RequestDescriptor) ([]seasonmap.Season, error) {
+	id := d.GetExternalIds()["tmdb"]
+	failed := r.tmdbFailed.Load()
+	waiting := failed != 0 && r.now().Before(time.Unix(0, failed).Add(tmdbRetryAfter))
+	if waiting && id != "" && tmdbKey(conn) != "" {
+		if v, ok := r.tmdb.Load(id); !ok || !r.now().Before(v.(cachedSeasons).until) {
+			return nil, errTMDBSkipped
+		}
+	}
+	return r.tmdbSeasonsOf(ctx, conn, d)
+}
+
 // matchSeasons turns the TMDB season numbers Silo asked for into Scryer season
 // numbers, by air date and episode count (see seasonmap). With no TMDB seasons
 // the numbers are used as they are.
@@ -402,8 +431,14 @@ func (r *Router) tmdbSeasons(ctx context.Context, key, tmdbID string) ([]seasonm
 	}
 	seasons, err := tmdb.New(r.tmdbBase, key).Seasons(ctx, tmdbID)
 	if err != nil {
+		// A refused token and an unknown series are answers, and quick ones; a
+		// call the caller gave up on says nothing about TMDB.
+		if !errors.Is(err, tmdb.ErrKeyRefused) && !errors.Is(err, tmdb.ErrNotFound) && ctx.Err() == nil {
+			r.tmdbFailed.Store(r.now().UnixNano())
+		}
 		return nil, err
 	}
+	r.tmdbFailed.Store(0)
 	now := r.now()
 	r.tmdb.Range(func(k, v any) bool { // drop expired entries: the process lives long
 		if !now.Before(v.(cachedSeasons).until) {
@@ -549,7 +584,9 @@ func (r *Router) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusReque
 		conns[c.GetId()] = c
 	}
 	resp := &pluginv1.CheckStatusResponse{}
-	titles := map[string]*scryer.Title{}
+	// Silo sends one target per quality, and they usually share the Scryer
+	// title: each title is read and judged once per call.
+	states := map[string]titleState{}
 	for _, t := range req.GetTargets() {
 		st := &pluginv1.TargetStatus{Quality: t.GetQuality(), ConnectionId: t.GetConnectionId()}
 		conn, ok := conns[t.GetConnectionId()]
@@ -559,42 +596,66 @@ func (r *Router) CheckStatus(ctx context.Context, req *pluginv1.CheckStatusReque
 			continue
 		}
 		key := t.GetConnectionId() + "/" + t.GetExternalId()
-		title, seen := titles[key]
+		state, seen := states[key]
 		if !seen {
 			var err error
-			title, err = r.newClient(conn).Title(ctx, t.GetExternalId())
+			state, err = r.readState(ctx, conn, t.GetExternalId(), req.GetRequest())
 			if err != nil {
 				// Silo keeps the target as it is and asks again next pass.
 				return nil, err
 			}
-			titles[key] = title
+			states[key] = state
 		}
-		var seasons []int32
-		if d := req.GetRequest(); d.GetMediaType() == "series" {
-			seasons = d.GetSeasons()
-			// The status only needs the seasons; if they cannot be matched now
-			// (TMDB down, say) the numbers are used rather than guessing a failure.
-			if theirs, err := r.tmdbSeasonsOf(ctx, conn, d); err == nil {
-				if mapped, err := matchSeasons(ctx, r.newClient(conn), t.GetExternalId(), seasons, theirs, false); err == nil {
-					seasons = mapped
-				}
-			}
-		}
-		// A season with a file may still have monitored episodes to come, so when
-		// every requested season has some file the episodes are counted.
-		complete := false
-		if len(seasons) > 0 && title != nil && progressOf(title.Queue, r.now()) == nil && seasonsHaveFiles(title, seasons) {
-			missing, err := r.newClient(conn).MissingMonitoredEpisodes(ctx, t.GetExternalId(), seasons)
-			if err != nil {
-				// Silo keeps the target as it is and asks again next pass.
-				return nil, err
-			}
-			complete = missing == 0
-		}
-		r.describe(st, title, seasons, complete)
+		r.describe(st, state.title, state.seasons, state.complete)
 		resp.Statuses = append(resp.Statuses, st)
 	}
 	return resp, nil
+}
+
+// titleState is what CheckStatus needs to know about a Scryer title.
+type titleState struct {
+	title    *scryer.Title // nil: Scryer no longer has it
+	seasons  []int32       // the requested seasons, in Scryer's numbers
+	complete bool          // every monitored episode in them has a file
+	// unmatched: a TMDB token is set but the seasons could not be matched, so
+	// the request is not judged complete (Scryer's season 1 alone can be done
+	// while the rest of TMDB's season 1 is missing).
+	unmatched bool
+}
+
+// readState reads a title and judges the requested seasons.
+func (r *Router) readState(ctx context.Context, conn *pluginv1.RouterConnection, titleID string, d *pluginv1.RequestDescriptor) (titleState, error) {
+	var state titleState
+	title, err := r.newClient(conn).Title(ctx, titleID)
+	if err != nil {
+		return state, err
+	}
+	state.title = title
+	if d.GetMediaType() == "series" {
+		state.seasons = d.GetSeasons()
+		// The status only needs the seasons; if they cannot be matched now
+		// (TMDB down, say) the numbers are used rather than guessing a failure.
+		if theirs, err := r.statusSeasonsOf(ctx, conn, d); err == nil {
+			if mapped, err := matchSeasons(ctx, r.newClient(conn), titleID, state.seasons, theirs, false); err == nil {
+				state.seasons = mapped
+			} else {
+				state.unmatched = true
+			}
+		} else if !errors.Is(err, tmdb.ErrNotFound) {
+			// A series TMDB does not know has nothing to match against.
+			state.unmatched = true
+		}
+	}
+	// A season with a file may still have monitored episodes to come, so when
+	// every requested season has some file the episodes are counted.
+	if len(state.seasons) > 0 && title != nil && !state.unmatched && progressOf(title.Queue, r.now()) == nil && seasonsHaveFiles(title, state.seasons) {
+		missing, err := r.newClient(conn).MissingMonitoredEpisodes(ctx, titleID, state.seasons)
+		if err != nil {
+			return state, err
+		}
+		state.complete = missing == 0
+	}
+	return state, nil
 }
 
 // seasonsHaveFiles reports whether every requested season Scryer has got at
@@ -711,11 +772,32 @@ func (r *Router) TestConnection(ctx context.Context, req *pluginv1.TestConnectio
 	err := r.newClient(req.GetConnection()).Me(ctx)
 	switch {
 	case err == nil:
-		return &pluginv1.TestConnectionResponse{Ok: true, Message: "Connected to Scryer."}, nil
+		return r.testTMDB(ctx, tmdbKey(req.GetConnection())), nil
 	case errors.Is(err, scryer.ErrUnauthorized):
 		return &pluginv1.TestConnectionResponse{Message: "Scryer refused the API key. Create a key in Scryer under your profile's API keys."}, nil
 	default:
 		return &pluginv1.TestConnectionResponse{Message: "Could not reach Scryer: " + err.Error()}, nil
+	}
+}
+
+// testTMDB finishes a connection test that reached Scryer by checking the TMDB
+// token, if one is set. A token that cannot work fails the test, since series
+// requests would not go through with it; a TMDB that cannot be asked does not.
+func (r *Router) testTMDB(ctx context.Context, key string) *pluginv1.TestConnectionResponse {
+	const connected = "Connected to Scryer."
+	if key == "" {
+		return &pluginv1.TestConnectionResponse{Ok: true, Message: connected}
+	}
+	if problem := tmdbKeyProblem(key); problem != "" {
+		return &pluginv1.TestConnectionResponse{Message: connected + " " + problem}
+	}
+	switch err := tmdb.New(r.tmdbBase, key).CheckToken(ctx); {
+	case err == nil:
+		return &pluginv1.TestConnectionResponse{Ok: true, Message: connected + " TMDB accepted the token."}
+	case errors.Is(err, tmdb.ErrKeyRefused):
+		return &pluginv1.TestConnectionResponse{Message: connected + " TMDB refused the API Read Access Token; check it in the plugin settings."}
+	default:
+		return &pluginv1.TestConnectionResponse{Ok: true, Message: connected + " The TMDB token could not be checked: " + shorten(err.Error(), 200)}
 	}
 }
 

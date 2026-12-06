@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -49,6 +50,10 @@ type fakeScryer struct {
 	tagCreateRace bool     // another request defines the tag just first: create fails, the label exists
 	tagsDown      bool     // the tag list answers 503, as when Scryer is restarting
 	tagged        []string // labels sent to updateTitleTags
+
+	ops map[string]int // queries asked, by operation name
+
+	datesErr bool // makes the season dates query fail
 }
 
 func (f *fakeScryer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -66,6 +71,12 @@ func (f *fakeScryer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		f.t.Fatal(err)
+	}
+	if name := strings.Fields(strings.NewReplacer("(", " ", "{", " ").Replace(body.Query)); len(name) > 1 {
+		if f.ops == nil {
+			f.ops = map[string]int{}
+		}
+		f.ops[name[1]]++
 	}
 	reply := func(data map[string]any) { _ = json.NewEncoder(w).Encode(map[string]any{"data": data}) }
 	input := func() map[string]any { return body.Variables["input"].(map[string]any) }
@@ -132,6 +143,8 @@ func (f *fakeScryer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.Contains(body.Query, "triggerAcquisitionSearch"):
 		f.searches++
 		reply(map[string]any{"triggerAcquisitionSearch": map[string]any{"id": "job"}})
+	case strings.Contains(body.Query, "SiloSeasonDates") && f.datesErr:
+		w.WriteHeader(http.StatusServiceUnavailable)
 	case strings.Contains(body.Query, "title(id"):
 		title := f.title
 		if f.reads++; title != nil && f.reads <= f.hydrateAfter {
@@ -154,6 +167,7 @@ func newTestRouter(t *testing.T, fake *fakeScryer) (*Router, *pluginv1.RouterCon
 	t.Cleanup(srv.Close)
 	r := New()
 	r.now = func() time.Time { return time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC) }
+	r.tmdbBase = "http://127.0.0.1:1" // no test reaches the real TMDB; those that need it set a fake
 	conn := &pluginv1.RouterConnection{Id: "c1", BaseUrl: srv.URL + "/", ApiKey: "ska_good"}
 	withConfig(t, conn, nil)
 	return r, conn
@@ -1418,5 +1432,273 @@ func TestSeasonIsDoneWhenEveryMonitoredEpisodeHasAFile(t *testing.T) {
 				t.Fatalf("status = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// Silo sends one target per quality, all with the same Scryer title: the title
+// is judged once per call, and every target gets that answer.
+func TestCheckStatusJudgesATitleOncePerCall(t *testing.T) {
+	fake := &fakeScryer{title: seasonTitle(season("c1", "SEASON", "1", true, 2, 2, 2, "2022-01-09"))}
+	r, conn := newTestRouter(t, fake)
+	r.tmdbBase = fakeTMDB(t, http.StatusOK, [][3]any{{1, "2022-01-09", 2}}).URL
+	d := seasonRequest(1)
+	d.ExternalIds["tmdb"] = "123249"
+	var targets []*pluginv1.TargetRef
+	for _, q := range []string{"1080p", "2160p", "720p", "480p"} {
+		targets = append(targets, &pluginv1.TargetRef{Quality: q, ConnectionId: "c1", ExternalId: "t1"})
+	}
+	resp, err := r.CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{Request: d, Targets: targets, Connections: []*pluginv1.RouterConnection{conn}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.GetStatuses()) != len(targets) {
+		t.Fatalf("statuses = %d", len(resp.GetStatuses()))
+	}
+	for i, st := range resp.GetStatuses() {
+		if st.GetQuality() != targets[i].GetQuality() || st.GetStatus() != statusCompleted {
+			t.Fatalf("target %d: quality %q, status %q", i, st.GetQuality(), st.GetStatus())
+		}
+	}
+	for _, op := range []string{"SiloTitle", "SiloSeasonDates", "SiloMissing"} {
+		if fake.ops[op] != 1 {
+			t.Fatalf("%s asked %d times, want 1 (all: %v)", op, fake.ops[op], fake.ops)
+		}
+	}
+}
+
+// A TMDB that does not answer made every status check wait for the client's
+// timeout, for every request on every pass. After a failure the status checks
+// leave it alone for a while; Fulfill still asks, and a refused token or an
+// unknown series is not remembered.
+func TestStatusChecksLeaveAFailedTMDBAlone(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status int
+		hits   int32 // after two checks in a row
+	}{
+		"server error":   {http.StatusServiceUnavailable, 1},
+		"rate limited":   {http.StatusTooManyRequests, 1},
+		"token refused":  {http.StatusUnauthorized, 2},
+		"unknown series": {http.StatusNotFound, 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var hits atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(tc.status)
+			}))
+			t.Cleanup(srv.Close)
+			r, conn := newTestRouter(t, &fakeScryer{title: seasonTitle(season("c1", "SEASON", "1", true, 2, 0, 2, "2022-01-09"))})
+			r.tmdbBase = srv.URL
+			clock := time.Date(2026, 11, 1, 12, 0, 0, 0, time.UTC)
+			r.now = func() time.Time { return clock }
+			d := seasonRequest(1)
+			d.ExternalIds["tmdb"] = "100"
+			check := func() {
+				t.Helper()
+				resp, err := r.CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
+					Request:     d,
+					Targets:     []*pluginv1.TargetRef{{Quality: "1080p", ConnectionId: "c1", ExternalId: "t1"}},
+					Connections: []*pluginv1.RouterConnection{conn},
+				})
+				if err != nil || resp.GetStatuses()[0].GetStatus() != statusQueued {
+					t.Fatalf("resp = %v, err = %v", resp, err)
+				}
+			}
+			check()
+			check()
+			if got := hits.Load(); got != tc.hits {
+				t.Fatalf("TMDB asked %d times by two checks, want %d", got, tc.hits)
+			}
+			// Fulfill always asks: it must not add with unmatched numbers.
+			before := hits.Load()
+			_, _ = fulfill(t, r, conn, d)
+			if got := hits.Load(); got != before+1 {
+				t.Fatalf("Fulfill asked TMDB %d times, want 1", got-before)
+			}
+			// Once the wait is over, a status check asks again.
+			clock = clock.Add(tmdbRetryAfter + time.Second)
+			before = hits.Load()
+			check()
+			if got := hits.Load(); got != before+1 {
+				t.Fatalf("after the wait TMDB was asked %d times, want 1", got-before)
+			}
+		})
+	}
+}
+
+// Seasons TMDB already answered stay in use while another call to it fails, and
+// a good answer ends the wait.
+func TestFailedTMDBKeepsCachedSeasons(t *testing.T) {
+	var down atomic.Bool
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		if down.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"seasons": []map[string]any{{"season_number": 1, "air_date": "2022-01-09", "episode_count": 4}}})
+	}))
+	t.Cleanup(srv.Close)
+	// TMDB's season 1 is Scryer's seasons 1 and 2; only matched numbers see
+	// that season 2 is still missing.
+	r, conn := newTestRouter(t, &fakeScryer{title: seasonTitle(season("c1", "SEASON", "1", true, 2, 2, 2, "2022-01-09"), season("c2", "SEASON", "2", true, 2, 0, 2, "2025-01-06"))})
+	r.tmdbBase = srv.URL
+	status := func(tmdbID string) string {
+		t.Helper()
+		d := seasonRequest(1)
+		d.ExternalIds["tmdb"] = tmdbID
+		resp, err := r.CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
+			Request:     d,
+			Targets:     []*pluginv1.TargetRef{{Quality: "1080p", ConnectionId: "c1", ExternalId: "t1"}},
+			Connections: []*pluginv1.RouterConnection{conn},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp.GetStatuses()[0].GetStatus()
+	}
+	if got := status("100"); got != statusQueued {
+		t.Fatalf("matched: %q", got)
+	}
+	down.Store(true)
+	status("200") // fails: the wait starts
+	before := hits.Load()
+	if got := status("100"); got != statusQueued || hits.Load() != before {
+		t.Fatalf("cached series: status %q, TMDB asked %d times", got, hits.Load()-before)
+	}
+}
+
+// When TMDB goes down and the series is not cached, the status must not be
+// reported completed with the wrong (Silo-numbered) season set: a split season
+// (TMDB S1 = Scryer S1+S2) would look complete on Scryer's S1 alone while S2
+// is still missing. Completion is held until TMDB answers again.
+func TestTMDBDownPreventsSpuriousCompletion(t *testing.T) {
+	var tmdbDown atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if tmdbDown.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"seasons": []map[string]any{{"season_number": 1, "air_date": "2022-01-09", "episode_count": 4}},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	// TMDB S1 = Scryer c1+c2; c1 is done, c2 is not. With only Silo's season [1],
+	// Scryer's c1 alone would appear complete.
+	r, conn := newTestRouter(t, &fakeScryer{title: seasonTitle(
+		season("c1", "SEASON", "1", true, 2, 2, 2, "2022-01-09"),
+		season("c2", "SEASON", "2", true, 2, 0, 2, "2025-01-06"),
+	)})
+	r.tmdbBase = srv.URL
+	check := func(id, want string) {
+		t.Helper()
+		d := seasonRequest(1)
+		d.ExternalIds["tmdb"] = id
+		resp, err := r.CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
+			Request:     d,
+			Targets:     []*pluginv1.TargetRef{{Quality: "1080p", ConnectionId: "c1", ExternalId: "t1"}},
+			Connections: []*pluginv1.RouterConnection{conn},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := resp.GetStatuses()[0].GetStatus(); got != want {
+			t.Fatalf("tmdb=%s: status = %q, want %q", id, got, want)
+		}
+	}
+	// With TMDB up, seasons are matched: S1 maps to c1+c2, and c2 is missing.
+	check("100", statusQueued)
+	// TMDB goes down. For an uncached series the mapping fails; completion must
+	// be held rather than reported with the wrong seasons.
+	tmdbDown.Store(true)
+	check("200", statusQueued) // first call: TMDB fails and starts the wait
+	check("200", statusQueued) // second call: errTMDBSkipped, still must be queued
+}
+
+// With a token set, a request whose seasons cannot be matched is not completed.
+// A series TMDB does not know has nothing to match and keeps Silo's numbers.
+func TestUnmatchedSeasonsAreNotCompleted(t *testing.T) {
+	for name, tc := range map[string]struct {
+		tmdb     int
+		datesErr bool
+		want     string
+	}{
+		"token refused":            {http.StatusUnauthorized, false, statusQueued},
+		"season dates not read":    {http.StatusOK, true, statusQueued},
+		"series unknown to TMDB":   {http.StatusNotFound, false, statusCompleted},
+		"matched, both seasons in": {http.StatusOK, false, statusCompleted},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, conn := newTestRouter(t, &fakeScryer{datesErr: tc.datesErr, title: seasonTitle(
+				season("c1", "SEASON", "1", true, 2, 2, 2, "2022-01-09"),
+			)})
+			r.tmdbBase = fakeTMDB(t, tc.tmdb, [][3]any{{1, "2022-01-09", 2}}).URL
+			d := seasonRequest(1)
+			d.ExternalIds["tmdb"] = "100"
+			resp, err := r.CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
+				Request:     d,
+				Targets:     []*pluginv1.TargetRef{{Quality: "1080p", ConnectionId: "c1", ExternalId: "t1"}},
+				Connections: []*pluginv1.RouterConnection{conn},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := resp.GetStatuses()[0].GetStatus(); got != tc.want {
+				t.Fatalf("status = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// The connection test checked only Scryer, so a TMDB token that did not work
+// showed up at the first series request.
+func TestTestConnectionChecksTheTMDBToken(t *testing.T) {
+	for name, tc := range map[string]struct {
+		token   string
+		status  int
+		ok      bool
+		message string
+		asked   int32
+	}{
+		"no token":           {"", http.StatusOK, true, "Connected to Scryer.", 0},
+		"token accepted":     {"eyJtest", http.StatusOK, true, "Connected to Scryer. TMDB accepted the token.", 1},
+		"token refused":      {"eyJtest", http.StatusUnauthorized, false, "TMDB refused the API Read Access Token", 1},
+		"TMDB failing":       {"eyJtest", http.StatusServiceUnavailable, true, "could not be checked: TMDB answered HTTP 503", 1},
+		"API key, not token": {"0123abc", http.StatusOK, false, "must be the API Read Access Token", 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var asked atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path != "/3/authentication" || req.Header.Get("Authorization") != "Bearer "+tc.token {
+					t.Errorf("TMDB got %s with %q", req.URL.Path, req.Header.Get("Authorization"))
+				}
+				asked.Add(1)
+				w.WriteHeader(tc.status)
+			}))
+			t.Cleanup(srv.Close)
+			r, conn := newTestRouter(t, &fakeScryer{})
+			r.tmdbBase = srv.URL
+			withConfig(t, conn, map[string]any{configTMDBKey: tc.token})
+			got, err := r.TestConnection(context.Background(), &pluginv1.TestConnectionRequest{Connection: conn})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.GetOk() != tc.ok || !strings.Contains(got.GetMessage(), tc.message) || asked.Load() != tc.asked {
+				t.Fatalf("ok = %v, message = %q, TMDB asked %d times", got.GetOk(), got.GetMessage(), asked.Load())
+			}
+		})
+	}
+}
+
+// With Scryer refusing the key the test fails on that, and TMDB is not asked.
+func TestTestConnectionStopsAtScryer(t *testing.T) {
+	r, conn := newTestRouter(t, &fakeScryer{})
+	r.tmdbBase = "http://127.0.0.1:1"
+	conn.ApiKey = "ska_bad"
+	got, err := r.TestConnection(context.Background(), &pluginv1.TestConnectionRequest{Connection: conn})
+	if err != nil || got.GetOk() || strings.Contains(got.GetMessage(), "TMDB") {
+		t.Fatalf("resp = %v, err = %v", got, err)
 	}
 }
