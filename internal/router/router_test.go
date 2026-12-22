@@ -49,6 +49,10 @@ type fakeScryer struct {
 	tagCreateRace bool     // another request defines the tag just first: create fails, the label exists
 	tagsDown      bool     // the tag list answers 503, as when Scryer is restarting
 	tagged        []string // labels sent to updateTitleTags
+
+	searchBusy     int    // the first searches Scryer refuses because another one is running
+	searchErr      string // makes every search fail with this error (no reason code)
+	searchAttempts int    // searches asked for, refused or not
 }
 
 func (f *fakeScryer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -129,7 +133,18 @@ func (f *fakeScryer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			items = []map[string]any{}
 		}
 		reply(map[string]any{"titles": map[string]any{"items": items, "hasMore": false}})
+	case strings.Contains(body.Query, "triggerAcquisitionSearch") && f.searchErr != "":
+		f.searchAttempts++
+		_ = json.NewEncoder(w).Encode(map[string]any{"errors": []map[string]any{{"message": f.searchErr}}})
+	case strings.Contains(body.Query, "triggerAcquisitionSearch") && f.searchAttempts < f.searchBusy:
+		f.searchAttempts++
+		// What Scryer 0.22.4 and 0.23.0 answer (V: lab, 2026-11-23).
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": nil, "errors": []map[string]any{{
+			"message":    "validation: Another search is running. Wait for it to finish or cancel it before starting this search.",
+			"extensions": map[string]string{"code": "VALIDATION_ERROR", "reason": "ACQUISITION_ANOTHER_SEARCH_RUNNING"},
+		}}})
 	case strings.Contains(body.Query, "triggerAcquisitionSearch"):
+		f.searchAttempts++
 		f.searches++
 		reply(map[string]any{"triggerAcquisitionSearch": map[string]any{"id": "job"}})
 	case strings.Contains(body.Query, "title(id"):
@@ -1416,6 +1431,50 @@ func TestSeasonIsDoneWhenEveryMonitoredEpisodeHasAFile(t *testing.T) {
 			}
 			if got := resp.GetStatuses()[0].GetStatus(); got != tc.want {
 				t.Fatalf("status = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// Scryer runs one search at a time and refuses another with a reason code while
+// one is active (V 2026-11-23: two requests seconds apart, the second one's
+// search refused, and the admin saw "search did not start" with no reason).
+// Fulfill waits the other search out for a while; when it still cannot start
+// the search it says why, and says it right about a title Scryer already had.
+func TestSearchWaitsOutAnotherSearch(t *testing.T) {
+	defer func(p, b time.Duration) { scryer.SearchRetryPoll, searchRetryBudget = p, b }(scryer.SearchRetryPoll, searchRetryBudget)
+	scryer.SearchRetryPoll = 5 * time.Millisecond
+	searchRetryBudget = 60 * time.Millisecond
+	movie := &pluginv1.RequestDescriptor{MediaType: "movie", Title: "Alien", ExternalIds: map[string]string{"tmdb": "348"}}
+	for name, tc := range map[string]struct {
+		fake     fakeScryer
+		attempts int
+		searches int
+		message  string
+	}{
+		"busy twice, then started":  {fakeScryer{searchBusy: 2}, 3, 1, "Added to Scryer; searching for a release."},
+		"busy for the whole budget": {fakeScryer{searchBusy: 1000}, 0, 0, "Added to Scryer, but the search did not start (Scryer was busy with another search); Scryer's background search will pick it up."},
+		"title Scryer had, busy": {fakeScryer{searchBusy: 1000, reused: true, titles: []map[string]any{{"id": "t1", "externalIds": []map[string]string{{"source": "tmdb", "value": "348"}}}}, title: movieTitle(false, false)},
+			0, 0, "Monitored in Scryer, but the search did not start (Scryer was busy with another search); Scryer's background search will pick it up."},
+		"another error is not retried": {fakeScryer{searchErr: "scryer exploded"}, 1, 0, "Added to Scryer, but the search did not start (scryer: scryer exploded); Scryer's background search will pick it up."},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fake := tc.fake
+			r, conn := newTestRouter(t, &fake)
+			resp, err := fulfill(t, r, conn, movie)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := targetMessage(t, resp); got != tc.message {
+				t.Fatalf("message = %q, want %q", got, tc.message)
+			}
+			if fake.searches != tc.searches || (tc.attempts > 0 && fake.searchAttempts != tc.attempts) || (tc.attempts == 0 && fake.searchAttempts < 3) {
+				t.Fatalf("searches = %d, attempts = %d", fake.searches, fake.searchAttempts)
+			}
+			for _, tg := range resp.GetTargets() {
+				if tg.GetStatus() != statusQueued {
+					t.Fatalf("status = %q: the title is in Scryer, the request stays queued", tg.GetStatus())
+				}
 			}
 		})
 	}
