@@ -534,6 +534,27 @@ func (c *Client) setCollectionMonitored(ctx context.Context, id string, monitore
 	return c.do(ctx, set, map[string]any{"input": map[string]any{"collectionId": id, "monitored": monitored}}, &struct{}{})
 }
 
+// SkipsNewSeasons reports whether the title's monitor type leaves the seasons
+// Scryer adds later unmonitored.
+func (c *Client) SkipsNewSeasons(ctx context.Context, titleID string) (bool, error) {
+	var out struct {
+		Title *struct {
+			Tags []string `json:"tags"`
+		} `json:"title"`
+	}
+	if err := c.do(ctx, `query SiloMonitorType($id: ID!) { title(id: $id) { tags } }`, map[string]any{"id": titleID}, &out); err != nil || out.Title == nil {
+		return false, err
+	}
+	for _, tag := range out.Title.Tags {
+		switch tag {
+		case "scryer:monitor-type:none", "scryer:monitor-type:unmonitored", "scryer:monitor-type:advanced",
+			"scryer:monitor-type:pilot", "scryer:monitor-type:firstseason":
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // MonitorSpecials monitors the specials of a title the plugin has just created,
 // if it has any.
 func (c *Client) MonitorSpecials(ctx context.Context, titleID string) error {

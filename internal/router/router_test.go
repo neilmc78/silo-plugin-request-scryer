@@ -1718,6 +1718,98 @@ func TestTestConnectionStopsAtScryer(t *testing.T) {
 	}
 }
 
+// A requested season Scryer does not have: the title is monitored so Scryer adds
+// it, and the message says when its monitor type will leave the season out.
+func TestMissingSeasonPreparesTheTitle(t *testing.T) {
+	for monitorType, skips := range map[string]bool{
+		"futureepisodes": false, "missingandfutureepisodes": false, "allepisodes": false,
+		"none": true, "unmonitored": true, "advanced": true, "pilot": true, "firstseason": true,
+	} {
+		t.Run(monitorType, func(t *testing.T) {
+			title := seasonTitle(season("s1", "SEASON", "1", false, 2, 0, 0, ""))
+			title["monitored"] = false
+			title["tags"] = []string{"scryer:monitor-type:" + monitorType}
+			fake := &fakeScryer{reused: true, title: title}
+			r, conn := newTestRouter(t, fake)
+			r.tmdbBase = fakeTMDB(t, http.StatusOK, [][3]any{{1, "2022-01-09", 2}, {3, "2027-01-01", 8}}).URL
+			d := seasonRequest(3)
+			d.ExternalIds["tmdb"] = "100"
+			resp, err := fulfill(t, r, conn, d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(fake.titleCalls) != 1 || fake.searches != 0 {
+				t.Fatalf("monitored %v, searches %d", fake.titleCalls, fake.searches)
+			}
+			want := "In Scryer, which does not have season 3 yet."
+			if skips {
+				want += " Scryer will not monitor season 3 by itself: change the title's monitoring in Scryer."
+			}
+			if got := resp.GetTargets()[0]; got.GetStatus() != statusQueued || got.GetMessage() != want {
+				t.Fatalf("target = %v", got)
+			}
+		})
+	}
+}
+
+// Only a season Scryer can still add is waited for; the request for any other one
+// fails and leaves the title as it is.
+func TestMissingSeasonWaitsOnlyWhenItCanStillCome(t *testing.T) {
+	const waits, fails = "In Scryer, which does not have season 3 yet.", "Not in Scryer, and not upcoming on TMDB: season 3."
+	s1 := [3]any{1, "2022-01-09", 2}
+	for name, tc := range map[string]struct {
+		tmdb    [][3]any // nil: no token
+		seasons []int32
+		status  string
+		message string
+	}{
+		"airs later":             {[][3]any{s1, {3, "2027-01-01", 8}}, []int32{3}, statusQueued, waits},
+		"no date yet":            {[][3]any{s1, {3, "", 0}}, []int32{3}, statusQueued, waits},
+		"aired 12 days ago":      {[][3]any{s1, {3, "2026-10-20", 8}}, []int32{3}, statusQueued, waits},
+		"aired a month ago":      {[][3]any{s1, {3, "2026-10-01", 8}}, []int32{3}, statusFailed, fails},
+		"not on TMDB":            {[][3]any{s1}, []int32{3}, statusFailed, fails},
+		"no token":               {nil, []int32{3}, statusFailed, "Scryer could not monitor the seasons: scryer has no such season: season 3"},
+		"one to come, one not":   {[][3]any{s1, {3, "2027-01-01", 8}}, []int32{3, 9}, statusQueued, waits + " Left out, not in Scryer: season 9."},
+		"one there, one to come": {[][3]any{s1, {3, "2027-01-01", 8}}, []int32{1, 3}, statusQueued, "Monitored in Scryer; searching for a release. Left out, not in Scryer: season 3."},
+	} {
+		t.Run(name, func(t *testing.T) {
+			title := seasonTitle(season("s1", "SEASON", "1", false, 2, 0, 0, "2022-01-09"))
+			title["monitored"] = false
+			fake := &fakeScryer{reused: true, title: title}
+			r, conn := newTestRouter(t, fake)
+			d := seasonRequest(tc.seasons...)
+			d.ExternalIds["tmdb"] = "100"
+			if tc.tmdb == nil {
+				withConfig(t, conn, map[string]any{configTMDBKey: ""})
+			} else {
+				r.tmdbBase = fakeTMDB(t, http.StatusOK, tc.tmdb).URL
+			}
+			resp, err := fulfill(t, r, conn, d)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := resp.GetTargets()[0]; got.GetStatus() != tc.status || got.GetMessage() != tc.message {
+				t.Fatalf("target = %v", got)
+			}
+			if tc.status == statusFailed && len(fake.titleCalls)+len(fake.episodeCalls)+len(fake.collectionCalls)+fake.searches != 0 {
+				t.Fatalf("changed: titles %v, episodes %v, seasons %v, searches %d", fake.titleCalls, fake.episodeCalls, fake.collectionCalls, fake.searches)
+			}
+		})
+	}
+}
+
+// A title that disappears while its seasons are read has none to wait for.
+func TestTitleGoneWhileMonitoringSeasonsFails(t *testing.T) {
+	r, conn := newTestRouter(t, &fakeScryer{reused: true})
+	resp, err := fulfill(t, r, conn, seasonRequest(3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resp.GetTargets()[0]; got.GetStatus() != statusFailed {
+		t.Fatalf("target = %v", got)
+	}
+}
+
 // A series requested whole that Scryer has unmonitored with no file is switched
 // on; before, it stayed queued for good.
 func TestIdleWholeSeriesIsMonitored(t *testing.T) {

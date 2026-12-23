@@ -237,6 +237,8 @@ func (r *Router) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 	waitCtx, cancelWait := context.WithTimeout(ctx, seasonWaitBudget)
 	defer cancelWait()
 	var seasonNote string
+	var coming []int32  // requested seasons Scryer can still add
+	nothingYet := false // none of the requested seasons is in Scryer yet
 	switch {
 	case idle != nil:
 		var regular []int32
@@ -296,17 +298,38 @@ func (r *Router) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 			}
 		}
 		err = budgetSpent(ctx, err)
+		coming = comingSeasons(r.now(), theirs, missing)
 		switch {
+		case errors.Is(err, scryer.ErrSeasonNotFound) && len(coming) > 0:
+			nothingYet = true // the request waits for Scryer to add them
+		case errors.Is(err, scryer.ErrSeasonNotFound) && len(missing) > 0 && theirs != nil:
+			return failed(titleID, "Not in Scryer, and not upcoming on TMDB: "+scryer.SeasonList(missing)+"."), nil
 		case errors.As(err, &gqlErr), errors.Is(err, scryer.ErrSeasonNotFound):
 			return failed(titleID, "Scryer could not monitor the seasons: "+err.Error()), nil
 		case err != nil:
 			return nil, err // Silo retries the request
 		}
 		changed = changed || switched
-		if len(missing) > 0 {
-			// Scryer does not have these seasons (yet, say an upcoming one): the
-			// others are requested all the same.
-			seasonNote = " Left out, not in Scryer: " + scryer.SeasonList(missing) + "."
+		// Scryer does not have the missing seasons: the others are requested all
+		// the same.
+		leftOut := missing
+		if nothingYet {
+			leftOut = slices.DeleteFunc(slices.Clone(missing), func(n int32) bool { return slices.Contains(coming, n) })
+		}
+		if len(leftOut) > 0 {
+			seasonNote = " Left out, not in Scryer: " + scryer.SeasonList(leftOut) + "."
+		}
+		if len(coming) > 0 {
+			// Scryer only monitors the new seasons of a monitored title.
+			note, monitored, err := awaitSeasons(ctx, client, titleID, coming)
+			switch {
+			case errors.As(err, &gqlErr):
+				return failed(titleID, "Scryer could not monitor it: "+gqlErr.Error()), nil
+			case err != nil:
+				return nil, err
+			}
+			changed = changed || monitored
+			seasonNote += note
 		}
 	}
 
@@ -344,7 +367,10 @@ func (r *Router) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 	case added.Reused:
 		message = "Already in Scryer; searching for a release."
 	}
-	if !added.Reused || changed || (added.Reused && !series && !hasFile) {
+	if nothingYet {
+		message = "In Scryer, which does not have " + scryer.SeasonList(coming) + " yet."
+	}
+	if !nothingYet && (!added.Reused || changed || (added.Reused && !series && !hasFile)) {
 		if err := startSearch(ctx, client, titleID); err != nil {
 			// The title is monitored, so Scryer's own background search of what
 			// is wanted still finds it.
@@ -375,6 +401,45 @@ func monitorIfWaiting(ctx context.Context, client *scryer.Client, titleID string
 		return false, err
 	}
 	return true, client.SetTitleMonitored(ctx, titleID)
+}
+
+// scryerLag is how long after a season's first episode Scryer may still lack it.
+const scryerLag = 14 * 24 * time.Hour
+
+// comingSeasons returns the missing seasons Scryer can still add: TMDB lists them
+// without an air date, with one to come, or with one within scryerLag. A missing
+// season has Silo's number (see seasonmap.Map). Without TMDB seasons nothing is
+// known to be coming.
+func comingSeasons(now time.Time, theirs []seasonmap.Season, missing []int32) []int32 {
+	var coming []int32
+	for _, n := range missing {
+		i := slices.IndexFunc(theirs, func(s seasonmap.Season) bool { return s.Number == int(n) })
+		if i >= 0 && (theirs[i].Start.IsZero() || theirs[i].Start.After(now.Add(-scryerLag))) {
+			coming = append(coming, n)
+		}
+	}
+	return coming
+}
+
+// awaitSeasons prepares a title for requested seasons Scryer does not have yet:
+// the title is monitored, and the note says when its monitor type will leave
+// them out. monitored reports that the title was switched on.
+func awaitSeasons(ctx context.Context, client *scryer.Client, titleID string, missing []int32) (note string, monitored bool, err error) {
+	title, err := client.Title(ctx, titleID)
+	if err != nil || title == nil {
+		return "", false, err
+	}
+	if !title.Monitored {
+		if err := client.SetTitleMonitored(ctx, titleID); err != nil {
+			return "", false, err
+		}
+		monitored = true
+	}
+	skips, err := client.SkipsNewSeasons(ctx, titleID)
+	if err != nil || !skips {
+		return "", monitored, err
+	}
+	return " Scryer will not monitor " + scryer.SeasonList(missing) + " by itself: change the title's monitoring in Scryer.", monitored, nil
 }
 
 // searchRetryBudget is how long Fulfill waits for Scryer to finish another
