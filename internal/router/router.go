@@ -177,11 +177,22 @@ func (r *Router) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 		}
 		existing = id
 	}
+	// A series requested whole that Scryer already has is left alone, unless it
+	// is unmonitored with no file: it would never download.
+	var idle *scryer.Title
 	if whole && existing != "" {
-		for _, q := range qualities {
-			resp.Targets = append(resp.Targets, target(q, existing, statusQueued, "Already in Scryer; nothing to change."))
+		title, err := client.Title(ctx, existing)
+		switch {
+		case err != nil:
+			return nil, err
+		case title != nil && !title.Monitored && len(title.MediaFiles) == 0:
+			idle = title
+		default:
+			for _, q := range qualities {
+				resp.Targets = append(resp.Targets, target(q, existing, statusQueued, "Already in Scryer; nothing to change."))
+			}
+			return resp, nil
 		}
-		return resp, nil
 	}
 
 	// Scryer refuses a tag that is not defined, so define the tags first. A
@@ -227,6 +238,28 @@ func (r *Router) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 	defer cancelWait()
 	var seasonNote string
 	switch {
+	case idle != nil:
+		var regular []int32
+		for _, col := range idle.Collections {
+			if n, err := strconv.Atoi(col.Index); err == nil && n > 0 && col.Type == "SEASON" {
+				regular = append(regular, int32(n))
+			}
+		}
+		var err error
+		if len(regular) > 0 {
+			_, _, err = client.MonitorSeasons(waitCtx, titleID, regular, false)
+			err = budgetSpent(ctx, err)
+		}
+		if err == nil {
+			err = client.SetTitleMonitored(ctx, titleID)
+		}
+		switch {
+		case errors.As(err, &gqlErr):
+			return failed(titleID, "Scryer could not monitor it: "+gqlErr.Error()), nil
+		case err != nil:
+			return nil, err
+		}
+		changed = true
 	case !series && added.Reused:
 		// A movie Scryer already has is left alone when it has a file; without
 		// one it has to be monitored, or the request would never download.
@@ -253,6 +286,14 @@ func (r *Router) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 		var missing []int32
 		if err == nil {
 			switched, missing, err = client.MonitorSeasons(waitCtx, titleID, mapped, !added.Reused)
+		}
+		if err == nil && added.Reused {
+			// Episodes can be monitored in an unmonitored title, which downloads
+			// nothing: the title is switched on when some are still missing.
+			var idleTitle bool
+			if idleTitle, err = monitorIfWaiting(waitCtx, client, titleID, mapped); idleTitle {
+				switched = true
+			}
 		}
 		err = budgetSpent(ctx, err)
 		switch {
@@ -320,6 +361,20 @@ func (r *Router) Fulfill(ctx context.Context, req *pluginv1.FulfillRequest) (*pl
 		resp.Targets = append(resp.Targets, target(q, titleID, statusQueued, message))
 	}
 	return resp, nil
+}
+
+// monitorIfWaiting monitors an unmonitored title that has monitored episodes
+// without a file in the given seasons.
+func monitorIfWaiting(ctx context.Context, client *scryer.Client, titleID string, seasons []int32) (bool, error) {
+	title, err := client.Title(ctx, titleID)
+	if err != nil || title == nil || title.Monitored {
+		return false, err
+	}
+	n, err := client.MissingMonitoredEpisodes(ctx, titleID, seasons)
+	if err != nil || n == 0 {
+		return false, err
+	}
+	return true, client.SetTitleMonitored(ctx, titleID)
 }
 
 // searchRetryBudget is how long Fulfill waits for Scryer to finish another
