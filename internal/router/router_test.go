@@ -1896,3 +1896,39 @@ func TestSearchWaitsOutAnotherSearch(t *testing.T) {
 		})
 	}
 }
+
+// A requested season TMDB has not aired keeps the request open, also when Scryer
+// uses its number for part of an earlier TMDB season.
+func TestUpcomingSeasonHoldsCompletion(t *testing.T) {
+	s1 := season("s1", "SEASON", "1", true, 2, 2, 2, "2022-01-09")
+	s2 := season("s2", "SEASON", "2", true, 2, 2, 2, "2022-07-09")
+	for name, tc := range map[string]struct {
+		air    string
+		scryer []map[string]any
+		want   string
+	}{
+		"airs later":             {"2027-01-01", []map[string]any{s1}, statusQueued},
+		"airs later, split S1":   {"2027-01-01", []map[string]any{s1, s2}, statusQueued},
+		"no date yet":            {"", []map[string]any{s1}, statusQueued},
+		"no date, Scryer has it": {"", []map[string]any{s1, s2}, statusCompleted},
+		"aired, Scryer lacks it": {"2025-01-01", []map[string]any{s1}, statusCompleted},
+	} {
+		t.Run(name, func(t *testing.T) {
+			r, conn := newTestRouter(t, &fakeScryer{title: seasonTitle(tc.scryer...)})
+			r.tmdbBase = fakeTMDB(t, http.StatusOK, [][3]any{{1, "2022-01-09", 2}, {2, tc.air, 8}}).URL
+			d := seasonRequest(1, 2)
+			d.ExternalIds["tmdb"] = "100"
+			resp, err := r.CheckStatus(context.Background(), &pluginv1.CheckStatusRequest{
+				Request:     d,
+				Targets:     []*pluginv1.TargetRef{{Quality: "1080p", ConnectionId: "c1", ExternalId: "t1"}},
+				Connections: []*pluginv1.RouterConnection{conn},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := resp.GetStatuses()[0].GetStatus(); got != tc.want {
+				t.Fatalf("status = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

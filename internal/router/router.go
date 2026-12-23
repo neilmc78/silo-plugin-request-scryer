@@ -768,6 +768,8 @@ type titleState struct {
 	title    *scryer.Title // nil: Scryer no longer has it
 	seasons  []int32       // the requested seasons, in Scryer's numbers
 	complete bool          // every monitored episode in them has a file
+	// upcoming: a requested season has not aired yet.
+	upcoming bool
 	// unmatched: a TMDB token is set but the seasons could not be matched, so
 	// the request is not judged complete (Scryer's season 1 alone can be done
 	// while the rest of TMDB's season 1 is missing).
@@ -787,6 +789,7 @@ func (r *Router) readState(ctx context.Context, conn *pluginv1.RouterConnection,
 		// The status only needs the seasons; if they cannot be matched now
 		// (TMDB down, say) the numbers are used rather than guessing a failure.
 		if theirs, err := r.statusSeasonsOf(ctx, conn, d); err == nil {
+			state.upcoming = title != nil && hasUpcoming(r.now(), title, d.GetSeasons(), theirs)
 			if mapped, err := matchSeasons(ctx, r.newClient(conn), titleID, state.seasons, theirs, false); err == nil {
 				state.seasons = mapped
 			} else {
@@ -799,7 +802,7 @@ func (r *Router) readState(ctx context.Context, conn *pluginv1.RouterConnection,
 	}
 	// A season with a file may still have monitored episodes to come, so when
 	// every requested season has some file the episodes are counted.
-	if len(state.seasons) > 0 && title != nil && !state.unmatched && progressOf(title.Queue, r.now()) == nil && seasonsHaveFiles(title, state.seasons) {
+	if len(state.seasons) > 0 && title != nil && !state.unmatched && !state.upcoming && progressOf(title.Queue, r.now()) == nil && seasonsHaveFiles(title, state.seasons) {
 		missing, err := r.newClient(conn).MissingMonitoredEpisodes(ctx, titleID, state.seasons)
 		if err != nil {
 			return state, err
@@ -807,6 +810,30 @@ func (r *Router) readState(ctx context.Context, conn *pluginv1.RouterConnection,
 		state.complete = missing == 0
 	}
 	return state, nil
+}
+
+// hasUpcoming reports whether a requested season (TMDB's numbers) has not aired
+// yet, so the request cannot be done. The number says nothing about a season with
+// a date to come: Scryer can use it for part of an earlier TMDB season. A season
+// without a date is upcoming unless Scryer has one with its number. Without TMDB
+// seasons nothing is known to be upcoming.
+func hasUpcoming(now time.Time, title *scryer.Title, requested []int32, theirs []seasonmap.Season) bool {
+	for _, n := range requested {
+		i := slices.IndexFunc(theirs, func(s seasonmap.Season) bool { return s.Number == int(n) })
+		if i < 0 {
+			continue
+		}
+		if start := theirs[i].Start; !start.IsZero() {
+			if start.After(now) {
+				return true
+			}
+			continue
+		}
+		if !slices.ContainsFunc(title.Collections, func(col scryer.Collection) bool { return col.Index == strconv.Itoa(int(n)) }) {
+			return true
+		}
+	}
+	return false
 }
 
 // seasonsHaveFiles reports whether every requested season Scryer has got at
